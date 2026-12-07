@@ -1,0 +1,581 @@
+edition 7;
+
+// `shor`: Shor's algorithm on `qsim`'s state vector, factoring a small RSA modulus and decrypting with the key it
+// rebuilds (docs/shor.md).
+//
+//     shor --modulus N [--exponent E --cipher C1,C2,...] [--a A] [--seed S] [--runs R]
+//     shor --modulus N --ops K [--a A]
+//
+// The quantum part is given N and a base `a` only (docs/shor.md, section 1): the circuit is `circuit.c_u` for
+// a^(2^k) mod N, built from gates, on 2n + 3 qubits with one control qubit reused for the 2n bits of the phase. One
+// JSON line a run, and one at the end:
+//
+//     {"run":1,"a":7,"bits":"0110...","y":192,"t":8,"period":4,"factor":3,"gates":5184}
+//     {"modulus":15,"factors":[3,5],"runs":1,"qubits":11,"gates":5184,"exponent":3,"private":3,"plaintext":[2,7]}
+//
+// With `--ops K` it prints the operations of the controlled multiplication by a^(2^K) mod N (`op kind a b c m d`),
+// applies them to the state with H on the control and on every qubit of x, and prints that state (`amp i re im`): what
+// scripts/check_shor.py compares with Qiskit. The status is 0 when it factored N (and decrypted, if asked), 1 when no
+// run found a factor, 2 on a refusal.
+import qc.dump;
+import qc.gates;
+import qc.measure;
+import qc.state;
+import shor.circuit as circ;
+import std.bytes;
+import std.io;
+
+fn gcd(a: int, b: int) -> [] int {
+    var x = a;
+    var y = b;
+    while y != 0 {
+        let t = x % y;
+        x = y;
+        y = t;
+    }
+    return x;
+}
+
+// base^e mod m, by squaring.
+fn power(base: int, e: int, m: int) -> [] int {
+    var result = 1 % m;
+    var b = base % m;
+    var k = e;
+    while k > 0 {
+        if k & 1 == 1 {
+            result = result * b % m;
+        }
+        b = b * b % m;
+        k = k >> 1;
+    }
+    return result;
+}
+
+// a^-1 mod m, by Euclid; 0 when there is none.
+fn inverse(a: int, m: int) -> [] int {
+    var r0 = m;
+    var r1 = a % m;
+    var s0 = 0;
+    var s1 = 1;
+    while r1 != 0 {
+        let q = r0 / r1;
+        let r2 = r0 - q * r1;
+        r0 = r1;
+        r1 = r2;
+        let s2 = s0 - q * s1;
+        s0 = s1;
+        s1 = s2;
+    }
+    if r0 != 1 {
+        return 0;
+    }
+    return (s0 % m + m) % m;
+}
+
+fn width(n: int) -> [] int {
+    var b = 0;
+    while 1 << b <= n {
+        b = b + 1;
+    }
+    return b;
+}
+
+// Is n = b^k for some b >= 2, k >= 2? Shor's algorithm sees to this classically, before anything quantum.
+fn perfect_power(n: int) -> [] bool {
+    var b = 2;
+    var found = false;
+    while b * b <= n {
+        var v = b * b;
+        while v < n {
+            v = v * b;
+        }
+        if v == n {
+            found = true;
+        }
+        b = b + 1;
+    }
+    return found;
+}
+
+fn parse_int[&s](text: &s [byte]) -> [] int {
+    if len(text) == 0 || len(text) > 9 {
+        return -1;
+    }
+    var v = 0;
+    var i = 0;
+    while i < len(text) {
+        let c = int_of(text[i]);
+        if c < '0' || c > '9' {
+            return -1;
+        }
+        v = v * 10 + c - '0';
+        i = i + 1;
+    }
+    return v;
+}
+
+// Option slots in `o`.
+fn o_modulus() -> [] int {
+    return 0;
+}
+
+fn o_exponent() -> [] int {
+    return 1;
+}
+
+fn o_a() -> [] int {
+    return 2;
+}
+
+fn o_seed() -> [] int {
+    return 3;
+}
+
+fn o_runs() -> [] int {
+    return 4;
+}
+
+fn o_ops() -> [] int {
+    return 5;
+}
+
+fn o_blocks() -> [] int {
+    return 6;
+}
+
+fn o_first_block() -> [] int {
+    return 8;
+}
+
+fn most_blocks() -> [] int {
+    return 64;
+}
+
+// The comma-separated numbers of `text` into `o` from `o_first_block()`: answers false if one is not a number or
+// there are more than 64.
+fn read_blocks[&s, &o](text: &s [byte], o: &!o [int]) -> [] bool {
+    var from = 0;
+    var i = 0;
+    var ok = true;
+    var count = 0;
+    while i <= len(text) && ok {
+        var end = i == len(text);
+        if !end {
+            end = int_of(text[i]) == ',';
+        }
+        if end {
+            let v = parse_int(text[from..i]);
+            if v < 0 || count >= most_blocks() {
+                ok = false;
+            } else {
+                o[o_first_block() + count] = v;
+                count = count + 1;
+            }
+            from = i + 1;
+        }
+        i = i + 1;
+    }
+    o[o_blocks()] = count;
+    return ok;
+}
+
+// The arguments into `o`; answers a refusal's text, or "" when they are good.
+fn read_args[&g, &o](g: &g Args, o: &!o [int]) -> [args] &static [byte] {
+    o[o_modulus()] = -1;
+    o[o_exponent()] = -1;
+    o[o_a()] = -1;
+    o[o_seed()] = 1;
+    o[o_runs()] = 8;
+    o[o_ops()] = -1;
+    o[o_blocks()] = -1;
+    var k = 1;
+    while k < arg_count(g) {
+        if k + 1 >= arg_count(g) {
+            return "each option takes a value";
+        }
+        let name = arg(g, k);
+        let value = arg(g, k + 1);
+        if bytes.equal(name, "--cipher") {
+            if !read_blocks(value, o) {
+                return "--cipher is at most 64 numbers separated by commas";
+            }
+        } else {
+            let v = parse_int(value);
+            if v < 0 {
+                return "an option's value is a number";
+            }
+            if bytes.equal(name, "--modulus") {
+                o[o_modulus()] = v;
+            } else if bytes.equal(name, "--exponent") {
+                o[o_exponent()] = v;
+            } else if bytes.equal(name, "--a") {
+                o[o_a()] = v;
+            } else if bytes.equal(name, "--seed") {
+                o[o_seed()] = v;
+            } else if bytes.equal(name, "--runs") {
+                o[o_runs()] = v;
+            } else if bytes.equal(name, "--ops") {
+                o[o_ops()] = v;
+            } else {
+                return "the options are --modulus, --exponent, --cipher, --a, --seed, --runs and --ops";
+            }
+        }
+        k = k + 2;
+    }
+    let n = o[o_modulus()];
+    if n < 15 || n > 255 {
+        return "--modulus is 15 to 255 (at most 19 qubits)";
+    }
+    if n % 2 == 0 {
+        return "the modulus is even: 2 divides it, with nothing quantum";
+    }
+    if perfect_power(n) {
+        return "the modulus is a perfect power: Shor's algorithm finds that classically";
+    }
+    if o[o_a()] >= 0 && (o[o_a()] < 2 || o[o_a()] > n - 2) {
+        return "--a is 2 to N - 2";
+    }
+    if o[o_ops()] >= 0 && o[o_ops()] >= 2 * width(n) {
+        return "--ops K is below 2n";
+    }
+    if o[o_runs()] < 1 || o[o_runs()] > 64 {
+        return "--runs is 1 to 64";
+    }
+    if o[o_blocks()] >= 0 != o[o_exponent()] >= 0 {
+        return "--exponent and --cipher go together";
+    }
+    var b = 0;
+    while b < o[o_blocks()] {
+        if o[o_first_block() + b] >= n {
+            return "a ciphertext block is below the modulus";
+        }
+        b = b + 1;
+    }
+    if o[o_seed()] == 0 {
+        return "--seed is not 0 (the generator would stay at 0)";
+    }
+    return "";
+}
+
+// a^(2^k) mod N.
+fn power_of_two_power(a: int, k: int, modulus: int) -> [] int {
+    var v = a % modulus;
+    var i = 0;
+    while i < k {
+        v = v * v % modulus;
+        i = i + 1;
+    }
+    return v;
+}
+
+// From y / 2^t, the period: the first denominator of a convergent, or that times 2, 3 or 4, below N with a^r = 1
+// mod N; 0 when there is none. y = 0 says nothing about the period and gives 0: a search over every multiple of 1
+// would be finding the period classically, by trying each r (docs/shor.md, section 3).
+fn period_from(y: int, t: int, a: int, modulus: int) -> [] int {
+    if y == 0 {
+        return 0;
+    }
+    var num = y;
+    var den = 1 << t;
+    var k1 = 0;
+    var k2 = 1;
+    var found = 0;
+    while den != 0 && found == 0 {
+        let q = num / den;
+        let k = q * k1 + k2;
+        if k >= modulus {
+            den = 0;
+        } else {
+            var r = k;
+            while r > 1 && r < modulus && r <= 4 * k && found == 0 {
+                if power(a, r, modulus) == 1 {
+                    found = r;
+                }
+                r = r + k;
+            }
+            k2 = k1;
+            k1 = k;
+            let rest = num - q * den;
+            num = den;
+            den = rest;
+        }
+    }
+    return found;
+}
+
+fn json_int[&i](io: &!i Io, name: &static [byte], v: int) -> [io_write] int {
+    io.write_all(io, ",\"");
+    io.write_all(io, name);
+    io.write_all(io, "\":");
+    io.print_int(io, v);
+    return 0;
+}
+
+// One run of the quantum part: the 2n bits of the phase of a, read with one control qubit. Answers y; `bits` gets
+// them as text, first read first, and `gates[0]` grows by the operations applied.
+fn find_phase[&s, &o, &t, &r, &b, &c](st: &!s [float], ops: &!o [int], scratch: &!t [int], rng: &!r [int], bits: &!b [byte], gates_applied: &!c [int], a: int, modulus: int) -> [] int {
+    let n = width(modulus);
+    let t = 2 * n;
+    let q = 2 * n + 3;
+    let control = 2 * n + 2;
+    state.reset(st);
+    gates.x(st, q, 0);
+    var y = 0;
+    var last = 0;
+    var k = 0;
+    while k < t {
+        let pw = power_of_two_power(a, t - 1 - k, modulus);
+        circ.clear(ops);
+        circ.c_u(ops, scratch, 0, n, n, 2 * n + 1, control, pw, inverse(pw, modulus), modulus);
+        if last == 1 {
+            gates.x(st, q, control);
+        }
+        gates.h(st, q, control);
+        circ.apply(ops, st, q);
+        gates_applied[0] = gates_applied[0] + circ.count(ops) + 2;
+        var j = 0;
+        while j < k {
+            if y >> j & 1 == 1 {
+                gates.p(st, q, control, circ.angle(-1, k - j + 1));
+                gates_applied[0] = gates_applied[0] + 1;
+            }
+            j = j + 1;
+        }
+        gates.h(st, q, control);
+        last = measure.measure(st, q, control, rng);
+        if last == 1 {
+            y = y | 1 << k;
+            bits[k] = byte_of('1');
+        } else {
+            bits[k] = byte_of('0');
+        }
+        k = k + 1;
+    }
+    return y;
+}
+
+fn factor_and_decrypt[&h, &i, &o](heap: &!h Heap, io: &!i Io, o: &o [int]) -> [heap, io_write] int {
+    let n = width(o[o_modulus()]);
+    let stb = box_slice(heap, state.floats_for(2 * n + 3), 0.0);
+    let opsb = box_slice(heap, circ.room(n), 0);
+    let scb = box_slice(heap, circ.room(n), 0);
+    var status = 2;
+    borrow mut stb as &!s in {
+        borrow mut opsb as &!p in {
+            borrow mut scb as &!t in {
+                status = factor_with(io, contents(s), contents(p), contents(t), o);
+            }
+        }
+    }
+    unbox_slice(heap, stb);
+    unbox_slice(heap, opsb);
+    unbox_slice(heap, scb);
+    return status;
+}
+
+fn factor_with[&i, &s, &p, &t, &o](io: &!i Io, st: &!s [float], ops: &!p [int], scratch: &!t [int], o: &o [int]) -> [io_write] int {
+    let modulus = o[o_modulus()];
+    let n = width(modulus);
+    let q = 2 * n + 3;
+    var status = 1;
+    region r {
+        let rng = alloc_slice[r](1, o[o_seed()]);
+        let bits = alloc_slice[r](2 * n, byte_of('0'));
+        let applied = alloc_slice[r](1, 0);
+        var p = 0;
+        var run = 1;
+        while run <= o[o_runs()] && p == 0 {
+            var a = o[o_a()];
+            if a < 0 {
+                a = 2 + truncate(measure.next(rng) * float_of(modulus - 3));
+            }
+            io.write_all(io, "{\"run\":");
+            io.print_int(io, run);
+            json_int(io, "a", a);
+            let g = gcd(a, modulus);
+            if g > 1 {
+                // a shares a factor with N: found by gcd, with nothing quantum (reported as such)
+                p = g;
+                json_int(io, "gcd", g);
+            } else {
+                let y = find_phase(st, ops, scratch, rng, bits, applied, a, modulus);
+                io.write_all(io, ",\"bits\":\"");
+                io.write_all(io, bits);
+                io.write_all(io, "\"");
+                json_int(io, "y", y);
+                json_int(io, "t", 2 * n);
+                let period = period_from(y, 2 * n, a, modulus);
+                json_int(io, "period", period);
+                if period == 0 {
+                    io.write_all(io, ",\"why\":\"no period from this y\"");
+                } else if period % 2 == 1 {
+                    io.write_all(io, ",\"why\":\"the period is odd\"");
+                } else {
+                    let half = power(a, period / 2, modulus);
+                    if half == modulus - 1 {
+                        io.write_all(io, ",\"why\":\"a^(r/2) = -1 mod N\"");
+                    } else {
+                        var f = gcd(half + modulus - 1, modulus);
+                        if f == 1 || f == modulus {
+                            f = gcd(half + 1, modulus);
+                        }
+                        if f > 1 && f < modulus {
+                            p = f;
+                            json_int(io, "factor", f);
+                        } else {
+                            io.write_all(io, ",\"why\":\"the gcds are trivial\"");
+                        }
+                    }
+                }
+            }
+            json_int(io, "gates", applied[0]);
+            io.write_all(io, "}");
+            io.newline(io);
+            run = run + 1;
+        }
+        if p > 0 {
+            status = 0;
+            let other = modulus / p;
+            var small = p;
+            var large = other;
+            if other < p {
+                small = other;
+                large = p;
+            }
+            io.write_all(io, "{\"modulus\":");
+            io.print_int(io, modulus);
+            io.write_all(io, ",\"factors\":[");
+            io.print_int(io, small);
+            io.write_all(io, ",");
+            io.print_int(io, large);
+            io.write_all(io, "]");
+            json_int(io, "runs", run - 1);
+            json_int(io, "qubits", q);
+            json_int(io, "gates", applied[0]);
+            let e = o[o_exponent()];
+            if e >= 0 {
+                let phi = (small - 1) * (large - 1);
+                let d = inverse(e % phi, phi);
+                json_int(io, "exponent", e);
+                if d == 0 {
+                    io.write_all(io, ",\"why\":\"the exponent has no inverse mod (p-1)(q-1)\"");
+                    status = 1;
+                } else {
+                    json_int(io, "private", d);
+                    io.write_all(io, ",\"plaintext\":[");
+                    var b = 0;
+                    while b < o[o_blocks()] {
+                        if b > 0 {
+                            io.write_all(io, ",");
+                        }
+                        io.print_int(io, power(o[o_first_block() + b], d, modulus));
+                        b = b + 1;
+                    }
+                    io.write_all(io, "]");
+                }
+            }
+            io.write_all(io, "}");
+            io.newline(io);
+        }
+    }
+    return status;
+}
+
+// `--ops K`: the operations of c_u(a^(2^K)) and the state they make from H on the control and on x.
+fn show_ops[&h, &i, &o](heap: &!h Heap, io: &!i Io, o: &o [int]) -> [heap, io_write] int {
+    let n = width(o[o_modulus()]);
+    let stb = box_slice(heap, state.floats_for(2 * n + 3), 0.0);
+    let opsb = box_slice(heap, circ.room(n), 0);
+    let scb = box_slice(heap, circ.room(n), 0);
+    borrow mut stb as &!s in {
+        borrow mut opsb as &!p in {
+            borrow mut scb as &!t in {
+                show_with(io, contents(s), contents(p), contents(t), o);
+            }
+        }
+    }
+    unbox_slice(heap, stb);
+    unbox_slice(heap, opsb);
+    unbox_slice(heap, scb);
+    return 0;
+}
+
+fn show_with[&i, &s, &p, &t, &o](io: &!i Io, st: &!s [float], ops: &!p [int], scratch: &!t [int], o: &o [int]) -> [io_write] int {
+    let modulus = o[o_modulus()];
+    let n = width(modulus);
+    let q = 2 * n + 3;
+    var a = o[o_a()];
+    if a < 0 {
+        a = 2;
+    }
+    let pw = power_of_two_power(a, o[o_ops()], modulus);
+    circ.c_u(ops, scratch, 0, n, n, 2 * n + 1, 2 * n + 2, pw, inverse(pw, modulus), modulus);
+    io.write_all(io, "qubits ");
+    io.print_int(io, q);
+    io.write_all(io, " multiplier ");
+    io.print_int(io, pw);
+    io.newline(io);
+    var i = 0;
+    while i < circ.count(ops) {
+        io.write_all(io, "op");
+        var f = 0;
+        while f < 6 {
+            io.write_all(io, " ");
+            io.print_int(io, ops[1 + 6 * i + f]);
+            f = f + 1;
+        }
+        io.newline(io);
+        i = i + 1;
+    }
+    state.start(st);
+    gates.h(st, q, 2 * n + 2);
+    var x = 0;
+    while x < n {
+        gates.h(st, q, x);
+        x = x + 1;
+    }
+    circ.apply(ops, st, q);
+    region r {
+        let text = alloc_slice[r](32, byte_of(0));
+        dump.amplitudes(io, st, q, text);
+    }
+    return 0;
+}
+
+fn main(world: World) -> [] int {
+    let Split { io, ffi, fs, heap, args, net, clock, signals, exec } = split(world);
+    release(ffi);
+    release(fs);
+    release(net);
+    release(clock);
+    release(signals);
+    release(exec);
+    var status = 0;
+    var refusal = "";
+    region r {
+        let o = alloc_slice[r](8 + 64, 0);
+        borrow args as &g in {
+            refusal = read_args(g, o);
+        }
+        borrow mut io as &!i in {
+            if len(refusal) > 0 {
+                io.error_all(i, "shor: ");
+                io.error_all(i, refusal);
+                io.error_all(i, "\n");
+                status = 2;
+            } else {
+                borrow mut heap as &!h in {
+                    if o[o_ops()] >= 0 {
+                        status = show_ops(h, i, o);
+                    } else {
+                        status = factor_and_decrypt(h, i, o);
+                    }
+                }
+            }
+        }
+    }
+    release(args);
+    release(io);
+    release(heap);
+    return status;
+}
