@@ -22,6 +22,7 @@ noise on the density matrix (`docs/density-results.md`).
 - `docs/noise-profile.md`: per-qubit and per-pair gate error, asymmetric readout, and a device-style JSON profile file (`tools/qprofile.cho`; `profiles/example_5q.json` has invented numbers)
 - `docs/noise-results.md`: five channels, readout error and a gate-noise model, by trajectories, checked against exact density matrices
 - `docs/m3-results.md`: M3 results (byte-identical across backends and architectures; provenance)
+- `docs/shor.md`, `examples/shor`: Shor's algorithm factors a toy RSA modulus (15 to 247, up to 19 qubits) from gates, rebuilds the private key and decrypts; the circuit checked against Qiskit, the measured bits against the exact distribution (`scripts/check_shor.py`)
 
 ![The Bell-pair circuit](docs/img/bell-circuit.svg)
 

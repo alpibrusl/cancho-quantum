@@ -1,0 +1,265 @@
+edition 7;
+
+module shor.circuit;
+
+import qc.complex;
+import qc.gates;
+import qc.state;
+import std.math;
+import std.test;
+
+// The circuit of Shor's algorithm as a list of operations (docs/shor.md, section 2): Beauregard's modular
+// multiplication from Draper's adder in Fourier space, for any odd `N` below 256. Nothing here knows a factor or a
+// period: it is given `N`, a multiplier and its inverse mod `N`.
+//
+// The list is numbers, six an operation, after a count in `ops[0]`:
+//
+//     1 h q          2 x q          3 cx c t       7 cswap c a b
+//     4 p q m d      5 cp a b m d   6 ccp a b c m d
+//
+// a phase being `π·2m/2^d`, so that another program computes the same double from the same two integers. The
+// inverse of a list is the list reversed with every `m` negated (every other operation is its own inverse).
+
+pub fn op_h() -> [] int {
+    return 1;
+}
+
+pub fn op_x() -> [] int {
+    return 2;
+}
+
+pub fn op_cx() -> [] int {
+    return 3;
+}
+
+pub fn op_p() -> [] int {
+    return 4;
+}
+
+pub fn op_cp() -> [] int {
+    return 5;
+}
+
+pub fn op_ccp() -> [] int {
+    return 6;
+}
+
+pub fn op_cswap() -> [] int {
+    return 7;
+}
+
+// The room a list needs for `c_u` with `n` bits: 2 c_mult of n modular additions of at most 5(n+1) phases, 4 QFTs of
+// (n+1)(n+2)/2 gates and 3 more, 2 QFTs more each, and n swaps; with a margin.
+pub fn room(n: int) -> [] int {
+    let m = n + 1;
+    let qft = m * (m + 1) / 2;
+    let add = 5 * m + 4 * qft + 3;
+    let mult = n * add + 2 * qft;
+    return 1 + 6 * (2 * mult + n + 16);
+}
+
+pub fn count[&o](ops: &o [int]) -> [] int {
+    return ops[0];
+}
+
+pub fn clear[&o](ops: &!o [int]) -> [] int {
+    ops[0] = 0;
+    return 0;
+}
+
+fn emit[&o](ops: &!o [int], kind: int, a: int, b: int, c: int, m: int, d: int) -> [] int {
+    let at = 1 + 6 * ops[0];
+    test.assert(at + 6 <= len(ops));
+    ops[at] = kind;
+    ops[at + 1] = a;
+    ops[at + 2] = b;
+    ops[at + 3] = c;
+    ops[at + 4] = m;
+    ops[at + 5] = d;
+    ops[0] = ops[0] + 1;
+    return 0;
+}
+
+pub fn h[&o](ops: &!o [int], q: int) -> [] int {
+    return emit(ops, op_h(), q, 0, 0, 0, 0);
+}
+
+pub fn x[&o](ops: &!o [int], q: int) -> [] int {
+    return emit(ops, op_x(), q, 0, 0, 0, 0);
+}
+
+// A phase of π·2m/2^d on qubit `t`, with no control (`c1 < 0`), one, or two.
+pub fn phase[&o](ops: &!o [int], c1: int, c2: int, t: int, m: int, d: int) -> [] int {
+    if c1 < 0 {
+        return emit(ops, op_p(), t, 0, 0, m, d);
+    }
+    if c2 < 0 {
+        return emit(ops, op_cp(), c1, t, 0, m, d);
+    }
+    return emit(ops, op_ccp(), c1, c2, t, m, d);
+}
+
+// The QFT on the `m` qubits from `b0`, without swaps: qubit `b0 + j` ends with the phase exp(2πi·B/2^(j+1)), B the
+// register's value, little-endian. Qubit j is done before the ones below it, whose bits it reads.
+pub fn qft[&o](ops: &!o [int], b0: int, m: int) -> [] int {
+    var j = m - 1;
+    while j >= 0 {
+        h(ops, b0 + j);
+        var k = j - 1;
+        while k >= 0 {
+            phase(ops, b0 + k, -1, b0 + j, 1, j + 1 - k);
+            k = k - 1;
+        }
+        j = j - 1;
+    }
+    return 0;
+}
+
+// `qft` undone: its operations in the other order, each phase negated.
+pub fn iqft[&o](ops: &!o [int], b0: int, m: int) -> [] int {
+    var j = 0;
+    while j < m {
+        var k = 0;
+        while k < j {
+            phase(ops, b0 + k, -1, b0 + j, -1, j + 1 - k);
+            k = k + 1;
+        }
+        h(ops, b0 + j);
+        j = j + 1;
+    }
+    return 0;
+}
+
+// Adds `value` (any sign) to the register of `m` qubits from `b0`, which is in Fourier space: P(2π·value/2^(j+1)) on
+// qubit j, controlled by `c1` and `c2` when they are not negative. A phase that is a whole turn is left out.
+pub fn phi_add[&o](ops: &!o [int], b0: int, m: int, value: int, c1: int, c2: int) -> [] int {
+    var j = 0;
+    while j < m {
+        let turn = 1 << j + 1;
+        let v = (value % turn + turn) % turn;
+        if v != 0 {
+            phase(ops, c1, c2, b0 + j, v, j + 1);
+        }
+        j = j + 1;
+    }
+    return 0;
+}
+
+// b -> (b + a) mod N when both controls are 1 (Beauregard, figure 5), for b < N and 0 <= a < N; `b` is in Fourier
+// space before and after, its top qubit is the sign, and the ancilla is 0 before and after.
+pub fn mod_add[&o](ops: &!o [int], b0: int, m: int, anc: int, c1: int, c2: int, a: int, modulus: int) -> [] int {
+    let top = b0 + m - 1;
+    phi_add(ops, b0, m, a, c1, c2);
+    phi_add(ops, b0, m, 0 - modulus, -1, -1);
+    iqft(ops, b0, m);
+    emit(ops, op_cx(), top, anc, 0, 0, 0);
+    qft(ops, b0, m);
+    phi_add(ops, b0, m, modulus, anc, -1);
+    phi_add(ops, b0, m, 0 - a, c1, c2);
+    iqft(ops, b0, m);
+    x(ops, top);
+    emit(ops, op_cx(), top, anc, 0, 0, 0);
+    x(ops, top);
+    qft(ops, b0, m);
+    phi_add(ops, b0, m, a, c1, c2);
+    return 0;
+}
+
+// |c, x, b> -> |c, x, (b + c·a·x) mod N>, x the `n` qubits from `x0`: n modular additions of 2^i·a mod N, controlled
+// by c and x_i, between a QFT and its inverse.
+pub fn c_mult[&o](ops: &!o [int], x0: int, n: int, b0: int, anc: int, c: int, a: int, modulus: int) -> [] int {
+    let m = n + 1;
+    qft(ops, b0, m);
+    var i = 0;
+    var term = a % modulus;
+    while i < n {
+        mod_add(ops, b0, m, anc, c, x0 + i, term, modulus);
+        term = term * 2 % modulus;
+        i = i + 1;
+    }
+    iqft(ops, b0, m);
+    return 0;
+}
+
+// Appends the operations of `from` to `ops` in the other order, every phase negated: the inverse.
+pub fn append_inverse[&o, &f](ops: &!o [int], from: &f [int]) -> [] int {
+    var i = from[0] - 1;
+    while i >= 0 {
+        let at = 1 + 6 * i;
+        let kind = from[at];
+        var m = from[at + 4];
+        if kind == op_p() || kind == op_cp() || kind == op_ccp() {
+            m = 0 - m;
+        }
+        emit(ops, kind, from[at + 1], from[at + 2], from[at + 3], m, from[at + 5]);
+        i = i - 1;
+    }
+    return 0;
+}
+
+// Controlled multiplication by `a` mod N in place: |c, x, 0> -> |c, a^c·x mod N, 0> for x < N. `inverse` is a^-1 mod N;
+// `scratch` is a second list with `room(n)`.
+pub fn c_u[&o, &t](ops: &!o [int], scratch: &!t [int], x0: int, n: int, b0: int, anc: int, c: int, a: int, inverse: int, modulus: int) -> [] int {
+    c_mult(ops, x0, n, b0, anc, c, a, modulus);
+    var i = 0;
+    while i < n {
+        emit(ops, op_cswap(), c, x0 + i, b0 + i, 0, 0);
+        i = i + 1;
+    }
+    clear(scratch);
+    c_mult(scratch, x0, n, b0, anc, c, inverse, modulus);
+    append_inverse(ops, scratch);
+    return 0;
+}
+
+// A doubly controlled phase: the amplitudes whose three qubits are all 1 are multiplied by e^{i lambda}.
+pub fn ccp_gate[&s](st: &!s [float], n: int, a: int, b: int, c: int, lambda: float) -> [] int {
+    gates.distinct(n, a, b);
+    gates.distinct(n, a, c);
+    gates.distinct(n, b, c);
+    let all = 1 << a | 1 << b | 1 << c;
+    let ph = complex.make(math.cos(lambda), math.sin(lambda));
+    let total = state.amplitudes_for(n);
+    var i = 0;
+    while i < total {
+        if i & all == all {
+            state.put(st, i, complex.mul(state.get(st, i), ph));
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// The angle of a phase: π·2m/2^d, in that order.
+pub fn angle(m: int, d: int) -> [] float {
+    return gates.angle(2 * m, 1 << d);
+}
+
+// Applies the list to the state of `n` qubits.
+pub fn apply[&o, &s](ops: &o [int], st: &!s [float], n: int) -> [] int {
+    var i = 0;
+    while i < ops[0] {
+        let at = 1 + 6 * i;
+        let kind = ops[at];
+        let a = ops[at + 1];
+        let b = ops[at + 2];
+        let c = ops[at + 3];
+        if kind == op_h() {
+            gates.h(st, n, a);
+        } else if kind == op_x() {
+            gates.x(st, n, a);
+        } else if kind == op_cx() {
+            gates.cx(st, n, a, b);
+        } else if kind == op_p() {
+            gates.p(st, n, a, angle(ops[at + 4], ops[at + 5]));
+        } else if kind == op_cp() {
+            gates.cp(st, n, a, b, angle(ops[at + 4], ops[at + 5]));
+        } else if kind == op_ccp() {
+            ccp_gate(st, n, a, b, c, angle(ops[at + 4], ops[at + 5]));
+        } else {
+            gates.cswap(st, n, a, b, c);
+        }
+        i = i + 1;
+    }
+    return 0;
+}
