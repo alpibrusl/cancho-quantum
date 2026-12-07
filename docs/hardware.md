@@ -30,6 +30,10 @@ circuit's qubit layout mapped back to the profile; that is the next step after t
 Not testable without an account: the script's `--fake FakePerth` mode runs the whole path with Aer plus the fake device's
 noise standing in for the hardware (and says so in the file it writes, which is meant for testing the script, not for
 committing). The script was first written in a sandbox with no access to a device; the real run is below.
+CI runs that mode on every change (`scripts/check_hw_fake.py`, since 2026-12-07): the file must say it is not hardware, the
+stand-in and the model must agree (two samples of one noisy distribution: at most 0.074 apart on 2026-12-07), and the GHZ
+states must move further from the ideal as they grow (0.054, 0.092, 0.160, 0.233). It shows that the path works, not how a
+real device behaves.
 
 ## Where to register
 
