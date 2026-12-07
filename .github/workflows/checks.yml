@@ -1,0 +1,36 @@
+name: checks
+# A push to main, and a pull request's head. The compiler is cancho's main, built from its seed by itself, as
+# cancho-os does; the oracles are Qiskit and numpy. Only the checks that pass on main with that compiler are here
+# (2026-12-07): check_diff's two qasm trap fixtures still expect what #25 and #27 made legal, and check_qasm asks
+# for a cranelift backend the standalone compiler does not have. Each is to be added when fixed, not loosened.
+on:
+  push:
+    branches: [main]
+  pull_request:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  CANCHO_REF: main
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: tools
+        run: |
+          sudo apt-get update && sudo apt-get install -y clang lld llvm
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install --quiet qiskit numpy
+      - name: cancho, built from its seed by itself
+        run: |
+          git clone --depth 1 --branch "$CANCHO_REF" https://github.com/alpibrusl/cancho /tmp/cancho
+          sh /tmp/cancho/scripts/build-standalone.sh --out /tmp/cancho-out --rev "$(git -C /tmp/cancho rev-parse HEAD)"
+      - name: the simulator builds
+        run: /tmp/cancho-out/cancho build src/*.cho --std -o /tmp/qsim
+      - name: types (M2), every fixture refused or accepted as it says
+        run: /tmp/venv/bin/python scripts/check_types.py --compiler /tmp/cancho-out/cancho --backend llvm
+      - name: Shor against Qiskit and numpy (docs/shor.md), with 247
+        run: CANCHO=/tmp/cancho-out/cancho /tmp/venv/bin/python scripts/check_shor.py --long
+      - name: the landing page is what tools/site makes
+        run: PATH=/tmp/cancho-out:$PATH CANCHO=/tmp/cancho-out/cancho /tmp/venv/bin/python scripts/check_site.py
