@@ -1,6 +1,7 @@
 name: checks
-# A push to main, and a pull request's head. The compiler is cancho's main, built from its seed by itself, as
-# cancho-os does; the oracles are Qiskit and numpy. Only the checks that pass on main with that compiler are here
+# A push to main, and a pull request's head. The compiler is cancho at the commit CANCHO_REF names, built from its
+# seed by itself; the oracles are Qiskit and numpy. The commit is moved on purpose, in a change of its own whose CI is
+# the test of the new compiler (pinned 2026-12-07 to the main that passed with #35). Only the checks that pass on main with that compiler are here
 # (2026-12-07): check_diff's two qasm trap fixtures still expect what #25 and #27 made legal, and check_qasm asks
 # for a cranelift backend the standalone compiler does not have. Each is to be added when fixed, not loosened.
 # The hardware path runs with no account: a fake IBM device (FakePerth's noise on Aer) stands in for the device.
@@ -12,7 +13,7 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
-  CANCHO_REF: main
+  CANCHO_REF: 0d5a7984a3b69b778488f23ff5f28c59e63a9520
 jobs:
   checks:
     runs-on: ubuntu-24.04
@@ -25,7 +26,9 @@ jobs:
           /tmp/venv/bin/pip install --quiet qiskit qiskit-aer qiskit-ibm-runtime numpy
       - name: cancho, built from its seed by itself
         run: |
-          git clone --depth 1 --branch "$CANCHO_REF" https://github.com/alpibrusl/cancho /tmp/cancho
+          git init -q /tmp/cancho
+          git -C /tmp/cancho fetch -q --depth 1 https://github.com/alpibrusl/cancho "$CANCHO_REF"
+          git -C /tmp/cancho checkout -q FETCH_HEAD
           sh /tmp/cancho/scripts/build-standalone.sh --out /tmp/cancho-out --rev "$(git -C /tmp/cancho rev-parse HEAD)"
       - name: the simulator builds
         run: /tmp/cancho-out/cancho build src/*.cho --std -o /tmp/qsim
