@@ -1,0 +1,787 @@
+edition 7;
+
+// `shor-gpu`: the quantum part of `shor` run on a Metal GPU (Apple Silicon), the state vector in single precision.
+//
+//     shor-gpu --modulus N [--a A] [--seed S] [--runs R] [--check 1]
+//
+// The circuit is `shor.circuit`'s, the same list of operations `shor` applies; the random numbers are `qc.measure`'s
+// and the classical part is `shor`'s, so with the same options the two print the same lines. `--check 1` runs the CPU
+// state vector beside the GPU's and prints, last, the largest difference between an amplitude of one and of the other.
+//
+// The kernels are hand-written Metal (below), launched through cancho-gpu's Metal shim (`shim/canchogpu-metal.mm`),
+// so this program, unlike the rest of this repository, makes foreign calls: `Ffi("libmetalgpu")`. They are not
+// `.chx`: that language cuts a tensor into tiles at fixed strides, and a gate on a low-numbered qubit then gets
+// tiles of one to a few amplitudes (docs/shor-gpu.md).
+//
+// A run of consecutive phase gates (the greater part of this circuit) is one sweep: each amplitude adds up the turns
+// of the gates whose qubits are all 1, in 32-bit fixed point (exact), and is multiplied once.
+//
+// Status 0 when it factored N, 1 when no run found a factor, 2 on a refusal, 3 when the device failed or, with
+// `--check 1`, a bit measured on the GPU was not the CPU's.
+import qc.gates;
+import qc.measure;
+import qc.state;
+import shor.circuit as circ;
+import std.buffer;
+import std.bytes;
+import std.io;
+
+extern fn cgpu_open[&f](ffi: &f Ffi("libmetalgpu")) -> [ffi("libmetalgpu")] int;
+
+extern fn cgpu_compile[&f, &s](ffi: &f Ffi("libmetalgpu"), src: &s [byte]) -> [ffi("libmetalgpu")] int;
+
+extern fn cgpu_function[&f, &s](ffi: &f Ffi("libmetalgpu"), handle: int, name: &s [byte]) -> [ffi("libmetalgpu")] int;
+
+extern fn cgpu_alloc[&f](ffi: &f Ffi("libmetalgpu"), bytes: int) -> [ffi("libmetalgpu")] int;
+
+extern fn cgpu_zero[&f](ffi: &f Ffi("libmetalgpu"), buf: int) -> [ffi("libmetalgpu")] int;
+
+extern fn cgpu_upload_at[&f, &s](ffi: &f Ffi("libmetalgpu"), buf: int, offset: int, data: &s [byte]) -> [ffi("libmetalgpu")] int;
+
+extern fn cgpu_download_at[&f, &s](ffi: &f Ffi("libmetalgpu"), buf: int, offset: int, out: &!s [byte]) -> [ffi("libmetalgpu")] int;
+
+extern fn cgpu_arg[&f](ffi: &f Ffi("libmetalgpu"), buf: int) -> [ffi("libmetalgpu")] int;
+
+extern fn cgpu_arg_at[&f](ffi: &f Ffi("libmetalgpu"), buf: int, offset: int) -> [ffi("libmetalgpu")] int;
+
+extern fn cgpu_launch_async[&f](ffi: &f Ffi("libmetalgpu"), func: int, gx: int, gy: int, threads: int) -> [ffi("libmetalgpu")] int;
+
+extern fn cgpu_sync[&f](ffi: &f Ffi("libmetalgpu")) -> [ffi("libmetalgpu")] int;
+
+// The kernels. Buffer 0 is the state (one float2 an amplitude), buffer 1 the launch's parameters.
+fn kernels[&h](heap: &!h Heap) -> [heap] buffer.Buffer {
+    var s = buffer.empty(heap, 4096);
+    s = buffer.append(heap, s, "#include <metal_stdlib>\n");
+    s = buffer.append(heap, s, "using namespace metal;\n");
+    s = buffer.append(heap, s, "#define ARGS device float2 *s [[buffer(0)]], device const uint *p [[buffer(1)]]\n");
+    // H on qubit p[0]: one thread a pair
+    s = buffer.append(heap, s, "kernel void kh(ARGS, uint id [[thread_position_in_grid]]) {\n");
+    s = buffer.append(heap, s, "  uint low = (1u << p[0]) - 1u; uint i = ((id & ~low) << 1) | (id & low); uint j = i | (1u << p[0]);\n");
+    s = buffer.append(heap, s, "  float2 a = s[i], b = s[j]; const float c = 0.70710678118654752f;\n");
+    s = buffer.append(heap, s, "  s[i] = (a + b) * c; s[j] = (a - b) * c; }\n");
+    // X on qubit p[0] where every bit of p[1] is 1 (X, CNOT)
+    s = buffer.append(heap, s, "kernel void kx(ARGS, uint id [[thread_position_in_grid]]) {\n");
+    s = buffer.append(heap, s, "  uint low = (1u << p[0]) - 1u; uint i = ((id & ~low) << 1) | (id & low); uint j = i | (1u << p[0]);\n");
+    s = buffer.append(heap, s, "  if ((i & p[1]) == p[1]) { float2 a = s[i]; s[i] = s[j]; s[j] = a; } }\n");
+    // swap the qubits of bits p[1] and p[2] where the bit p[0] is 1: the thread with p[1] set and p[2] clear does both
+    s = buffer.append(heap, s, "kernel void kswap(ARGS, uint id [[thread_position_in_grid]]) {\n");
+    s = buffer.append(heap, s, "  if ((id & p[0]) == p[0] && (id & p[1]) != 0u && (id & p[2]) == 0u) {\n");
+    s = buffer.append(heap, s, "    uint j = id ^ p[1] ^ p[2]; float2 a = s[id]; s[id] = s[j]; s[j] = a; } }\n");
+    // p[0] phases: (mask, turns of 2^32)
+    s = buffer.append(heap, s, "kernel void kphase(ARGS, uint id [[thread_position_in_grid]]) {\n");
+    s = buffer.append(heap, s, "  uint turns = 0u; for (uint k = 0u; k < p[0]; k++) { uint m = p[1u + 2u * k]; if ((id & m) == m) turns += p[2u + 2u * k]; }\n");
+    s = buffer.append(heap, s, "  if (turns != 0u) { float t = float(int(turns)) * 1.4629180792671596e-9f;\n");
+    s = buffer.append(heap, s, "    float c = precise::cos(t), n = precise::sin(t); float2 v = s[id]; s[id] = float2(v.x * c - v.y * n, v.x * n + v.y * c); } }\n");
+    // the probability that the bit p[0] is 1, 64 amplitudes a thread, in units of 2^-31
+    s = buffer.append(heap, s, "kernel void kprob(ARGS, device uint *o [[buffer(2)]], uint id [[thread_position_in_grid]]) {\n");
+    s = buffer.append(heap, s, "  float sum = 0.0f; for (uint k = 0u; k < 64u; k++) { uint i = id * 64u + k; if ((i & p[0]) != 0u) sum += dot(s[i], s[i]); }\n");
+    s = buffer.append(heap, s, "  o[id] = uint(sum * 2147483648.0f + 0.5f); }\n");
+    // keep the half where the bit p[0] is p[1], scaled to length 1 (p[2] is its probability in units of 2^-31)
+    s = buffer.append(heap, s, "kernel void kkeep(ARGS, uint id [[thread_position_in_grid]]) {\n");
+    s = buffer.append(heap, s, "  uint has = (id & p[0]) != 0u ? 1u : 0u;\n");
+    s = buffer.append(heap, s, "  s[id] = has == p[1] ? s[id] * rsqrt(float(p[2]) * 4.656612873077393e-10f) : float2(0.0f); }\n");
+    // the state in units of 2^-30, for --check
+    s = buffer.append(heap, s, "kernel void kdump(ARGS, device int2 *o [[buffer(2)]], uint id [[thread_position_in_grid]]) {\n");
+    s = buffer.append(heap, s, "  o[id] = int2(rint(s[id] * 1073741824.0f)); }\n");
+    return s;
+}
+
+// Slots of the device context `g`.
+fn g_state() -> [] int {
+    return 0;
+}
+
+fn g_params() -> [] int {
+    return 1;
+}
+
+fn g_out() -> [] int {
+    return 2;
+}
+
+fn g_used() -> [] int {
+    return 3;
+}
+
+fn g_launches() -> [] int {
+    return 4;
+}
+
+fn g_size() -> [] int {
+    return 5;
+}
+
+fn g_terms() -> [] int {
+    return 6;
+}
+
+fn g_failed() -> [] int {
+    return 7;
+}
+
+// Kernel k's function handle is at g[8 + k]: kh, kx, kswap, kphase, kprob, kkeep, kdump.
+fn most_terms() -> [] int {
+    return 64;
+}
+
+fn param_bytes() -> [] int {
+    return 1048576;
+}
+
+fn put32[&b](out: &!b [byte], at: int, v: int) -> [] int {
+    out[at] = byte_of(v & 255);
+    out[at + 1] = byte_of(v >> 8 & 255);
+    out[at + 2] = byte_of(v >> 16 & 255);
+    out[at + 3] = byte_of(v >> 24 & 255);
+    return 0;
+}
+
+fn get32[&b](from: &b [byte], at: int) -> [] int {
+    return int_of(from[at]) + 256 * int_of(from[at + 1]) + 65536 * int_of(from[at + 2]) + 16777216 * int_of(from[at + 3]);
+}
+
+fn word[&g, &b](g: &!g [int], pb: &!b [byte], v: int) -> [] int {
+    put32(pb, g[g_used()], v);
+    g[g_used()] = g[g_used()] + 4;
+    return 0;
+}
+
+// Sends the parameters and runs what is encoded.
+fn submit[&f, &g, &b](ffi: &f Ffi("libmetalgpu"), g: &!g [int], pb: &b [byte]) -> [ffi("libmetalgpu")] int {
+    if g[g_used()] > 0 {
+        if cgpu_upload_at(ffi, g[g_params()], 0, pb[0..g[g_used()]]) < 0 {
+            g[g_failed()] = 1;
+        }
+    }
+    if cgpu_sync(ffi) < 0 {
+        g[g_failed()] = 1;
+    }
+    g[g_used()] = 0;
+    g[g_launches()] = 0;
+    return 0;
+}
+
+// Encodes kernel `k` over `threads` threads in groups of `group`; its parameters were written from byte `from`.
+fn launch[&f, &g, &b](ffi: &f Ffi("libmetalgpu"), g: &!g [int], pb: &b [byte], k: int, from: int, threads: int, group: int, out: bool) -> [ffi("libmetalgpu")] int {
+    cgpu_arg(ffi, g[g_state()]);
+    cgpu_arg_at(ffi, g[g_params()], from);
+    if out {
+        cgpu_arg(ffi, g[g_out()]);
+    }
+    if cgpu_launch_async(ffi, g[8 + k], threads / group, 1, group) < 0 {
+        g[g_failed()] = 1;
+    }
+    g[g_launches()] = g[g_launches()] + 1;
+    if g[g_launches()] >= 200 || g[g_used()] > param_bytes() - 4096 {
+        submit(ffi, g, pb);
+    }
+    return 0;
+}
+
+// The phases waiting in `terms` (mask, turns) become one launch.
+fn flush_phases[&f, &g, &b, &t](ffi: &f Ffi("libmetalgpu"), g: &!g [int], pb: &!b [byte], terms: &t [int]) -> [ffi("libmetalgpu")] int {
+    let count = g[g_terms()];
+    if count == 0 {
+        return 0;
+    }
+    let from = g[g_used()];
+    word(g, pb, count);
+    var i = 0;
+    while i < 2 * count {
+        word(g, pb, terms[i]);
+        i = i + 1;
+    }
+    g[g_terms()] = 0;
+    return launch(ffi, g, pb, 3, from, g[g_size()], 256, false);
+}
+
+// One operation of the circuit's list: a phase waits, anything else runs after the phases before it.
+fn gate[&f, &g, &b, &t](ffi: &f Ffi("libmetalgpu"), g: &!g [int], pb: &!b [byte], terms: &!t [int], kind: int, a: int, b: int, c: int, m: int, d: int) -> [ffi("libmetalgpu")] int {
+    if kind == circ.op_p() || kind == circ.op_cp() || kind == circ.op_ccp() {
+        var mask = 1 << a;
+        if kind != circ.op_p() {
+            mask = mask | 1 << b;
+        }
+        if kind == circ.op_ccp() {
+            mask = mask | 1 << c;
+        }
+        let turn = 1 << d;
+        let k = g[g_terms()];
+        terms[2 * k] = mask;
+        terms[2 * k + 1] = (m % turn + turn) % turn << 32 - d;
+        g[g_terms()] = k + 1;
+        if k + 1 == most_terms() {
+            flush_phases(ffi, g, pb, terms);
+        }
+        return 0;
+    }
+    flush_phases(ffi, g, pb, terms);
+    let from = g[g_used()];
+    if kind == circ.op_h() {
+        word(g, pb, a);
+        return launch(ffi, g, pb, 0, from, g[g_size()] / 2, 256, false);
+    }
+    if kind == circ.op_x() {
+        word(g, pb, a);
+        word(g, pb, 0);
+        return launch(ffi, g, pb, 1, from, g[g_size()] / 2, 256, false);
+    }
+    if kind == circ.op_cx() {
+        word(g, pb, b);
+        word(g, pb, 1 << a);
+        return launch(ffi, g, pb, 1, from, g[g_size()] / 2, 256, false);
+    }
+    word(g, pb, 1 << a);
+    word(g, pb, 1 << b);
+    word(g, pb, 1 << c);
+    return launch(ffi, g, pb, 2, from, g[g_size()], 256, false);
+}
+
+// Measures qubit `q` with the next number of `rng`, as `qc.measure` does, and collapses the state.
+fn measure_gpu[&f, &g, &b, &t, &r, &o](ffi: &f Ffi("libmetalgpu"), g: &!g [int], pb: &!b [byte], terms: &t [int], q: int, rng: &!r [int], got: &!o [byte]) -> [ffi("libmetalgpu")] int {
+    flush_phases(ffi, g, pb, terms);
+    var from = g[g_used()];
+    word(g, pb, 1 << q);
+    launch(ffi, g, pb, 4, from, g[g_size()] / 64, 32, true);
+    submit(ffi, g, pb);
+    let blocks = g[g_size()] / 64;
+    if cgpu_download_at(ffi, g[g_out()], 0, got[0..4 * blocks]) < 0 {
+        g[g_failed()] = 1;
+    }
+    var one = 0;
+    var i = 0;
+    while i < blocks {
+        one = one + get32(got, 4 * i);
+        i = i + 1;
+    }
+    let p1 = float_of(one) / 2147483648.0;
+    var outcome = 0;
+    var kept = 2147483648 - one;
+    if measure.next(rng) < p1 {
+        outcome = 1;
+        kept = one;
+    }
+    from = g[g_used()];
+    word(g, pb, 1 << q);
+    word(g, pb, outcome);
+    word(g, pb, kept);
+    launch(ffi, g, pb, 5, from, g[g_size()], 256, false);
+    return outcome;
+}
+
+// The largest |difference| between a component of the GPU's state and of `cpu`, in units of 2^-30.
+fn compare[&f, &g, &b, &t, &s, &o](ffi: &f Ffi("libmetalgpu"), g: &!g [int], pb: &!b [byte], terms: &t [int], cpu: &s [float], got: &!o [byte]) -> [ffi("libmetalgpu")] float {
+    flush_phases(ffi, g, pb, terms);
+    let from = g[g_used()];
+    word(g, pb, 0);
+    launch(ffi, g, pb, 6, from, g[g_size()], 256, true);
+    submit(ffi, g, pb);
+    if cgpu_download_at(ffi, g[g_out()], 0, got[0..8 * g[g_size()]]) < 0 {
+        g[g_failed()] = 1;
+    }
+    var worst = 0.0;
+    var i = 0;
+    while i < 2 * g[g_size()] {
+        var v = get32(got, 4 * i);
+        if v >= 2147483648 {
+            v = v - 4294967296;
+        }
+        var d = float_of(v) / 1073741824.0 - cpu[i];
+        if d < 0.0 {
+            d = 0.0 - d;
+        }
+        if d > worst {
+            worst = d;
+        }
+        i = i + 1;
+    }
+    return worst;
+}
+
+fn gcd(a: int, b: int) -> [] int {
+    var x = a;
+    var y = b;
+    while y != 0 {
+        let t = x % y;
+        x = y;
+        y = t;
+    }
+    return x;
+}
+
+fn power(base: int, e: int, m: int) -> [] int {
+    var result = 1 % m;
+    var b = base % m;
+    var k = e;
+    while k > 0 {
+        if k & 1 == 1 {
+            result = result * b % m;
+        }
+        b = b * b % m;
+        k = k >> 1;
+    }
+    return result;
+}
+
+// a^-1 mod m, by Euclid; 0 when there is none.
+fn inverse(a: int, m: int) -> [] int {
+    var r0 = m;
+    var r1 = a % m;
+    var s0 = 0;
+    var s1 = 1;
+    while r1 != 0 {
+        let q = r0 / r1;
+        let r2 = r0 - q * r1;
+        r0 = r1;
+        r1 = r2;
+        let s2 = s0 - q * s1;
+        s0 = s1;
+        s1 = s2;
+    }
+    if r0 != 1 {
+        return 0;
+    }
+    return (s0 % m + m) % m;
+}
+
+fn width(n: int) -> [] int {
+    var b = 0;
+    while 1 << b <= n {
+        b = b + 1;
+    }
+    return b;
+}
+
+fn perfect_power(n: int) -> [] bool {
+    var b = 2;
+    var found = false;
+    while b * b <= n {
+        var v = b * b;
+        while v < n {
+            v = v * b;
+        }
+        if v == n {
+            found = true;
+        }
+        b = b + 1;
+    }
+    return found;
+}
+
+// a^(2^k) mod N.
+fn power_of_two_power(a: int, k: int, modulus: int) -> [] int {
+    var v = a % modulus;
+    var i = 0;
+    while i < k {
+        v = v * v % modulus;
+        i = i + 1;
+    }
+    return v;
+}
+
+// `shor`'s: the period from y / 2^t by continued fractions, 0 when there is none (and for y = 0).
+fn period_from(y: int, t: int, a: int, modulus: int) -> [] int {
+    if y == 0 {
+        return 0;
+    }
+    var num = y;
+    var den = 1 << t;
+    var k1 = 0;
+    var k2 = 1;
+    var found = 0;
+    while den != 0 && found == 0 {
+        let q = num / den;
+        let k = q * k1 + k2;
+        if k >= modulus {
+            den = 0;
+        } else {
+            var r = k;
+            while r > 1 && r < modulus && r <= 4 * k && found == 0 {
+                if power(a, r, modulus) == 1 {
+                    found = r;
+                }
+                r = r + k;
+            }
+            k2 = k1;
+            k1 = k;
+            let rest = num - q * den;
+            num = den;
+            den = rest;
+        }
+    }
+    return found;
+}
+
+fn json_int[&i](io: &!i Io, name: &static [byte], v: int) -> [io_write] int {
+    io.write_all(io, ",\"");
+    io.write_all(io, name);
+    io.write_all(io, "\":");
+    io.print_int(io, v);
+    return 0;
+}
+
+// One run of the quantum part, as `shor`'s `find_phase`: the 2n bits of the phase of a, with one control qubit.
+// `cpu` is the CPU state to compare with, or empty; `report[0]` grows to the largest difference seen.
+fn find_phase[&f, &g, &b, &t, &o, &u, &r, &k, &c, &s, &d, &w](ffi: &f Ffi("libmetalgpu"), g: &!g [int], pb: &!b [byte], terms: &!t [int], ops: &!o [int], scratch: &!u [int], rng: &!r [int], bits: &!k [byte], gates_applied: &!c [int], cpu: &!s [float], got: &!d [byte], report: &!w [float], a: int, modulus: int) -> [ffi("libmetalgpu")] int {
+    let n = width(modulus);
+    let t = 2 * n;
+    let q = 2 * n + 3;
+    let control = 2 * n + 2;
+    let check = len(cpu) > 0;
+    // |x = 1>: amplitude 1 is 1.0 (the bytes of a binary32 1.0)
+    submit(ffi, g, pb);
+    cgpu_zero(ffi, g[g_state()]);
+    region r {
+        let unit = alloc_slice[r](4, byte_of(0));
+        put32(unit, 0, 1065353216);
+        if cgpu_upload_at(ffi, g[g_state()], 8, unit) < 0 {
+            g[g_failed()] = 1;
+        }
+    }
+    if check {
+        state.reset(cpu);
+        gates.x(cpu, q, 0);
+    }
+    var y = 0;
+    var last = 0;
+    var k = 0;
+    while k < t && g[g_failed()] == 0 {
+        let pw = power_of_two_power(a, t - 1 - k, modulus);
+        circ.clear(ops);
+        circ.c_u(ops, scratch, 0, n, n, 2 * n + 1, control, pw, inverse(pw, modulus), modulus);
+        if last == 1 {
+            gate(ffi, g, pb, terms, circ.op_x(), control, 0, 0, 0, 0);
+            if check {
+                gates.x(cpu, q, control);
+            }
+        }
+        gate(ffi, g, pb, terms, circ.op_h(), control, 0, 0, 0, 0);
+        var i = 0;
+        while i < circ.count(ops) {
+            let at = 1 + 6 * i;
+            gate(ffi, g, pb, terms, ops[at], ops[at + 1], ops[at + 2], ops[at + 3], ops[at + 4], ops[at + 5]);
+            i = i + 1;
+        }
+        if check {
+            gates.h(cpu, q, control);
+            circ.apply(ops, cpu, q);
+        }
+        gates_applied[0] = gates_applied[0] + circ.count(ops) + 2;
+        var j = 0;
+        while j < k {
+            if y >> j & 1 == 1 {
+                gate(ffi, g, pb, terms, circ.op_p(), control, 0, 0, -1, k - j + 1);
+                if check {
+                    gates.p(cpu, q, control, circ.angle(-1, k - j + 1));
+                }
+                gates_applied[0] = gates_applied[0] + 1;
+            }
+            j = j + 1;
+        }
+        gate(ffi, g, pb, terms, circ.op_h(), control, 0, 0, 0, 0);
+        var theirs = 0;
+        if check {
+            gates.h(cpu, q, control);
+            let d = compare(ffi, g, pb, terms, cpu, got);
+            if d > report[0] {
+                report[0] = d;
+            }
+            region r {
+                let copy = alloc_slice[r](1, rng[0]);
+                theirs = measure.measure(cpu, q, control, copy);
+            }
+        }
+        last = measure_gpu(ffi, g, pb, terms, control, rng, got);
+        if check && last != theirs {
+            g[g_failed()] = 2;
+        }
+        if last == 1 {
+            y = y | 1 << k;
+            bits[k] = byte_of('1');
+        } else {
+            bits[k] = byte_of('0');
+        }
+        k = k + 1;
+    }
+    // the last collapse is encoded and not yet run: a command left unsent would abort the process at exit
+    submit(ffi, g, pb);
+    return y;
+}
+
+// Option slots: modulus, a, seed, runs, check.
+fn read_args[&g, &o](args: &g Args, o: &!o [int]) -> [args] &static [byte] {
+    o[0] = -1;
+    o[1] = -1;
+    o[2] = 1;
+    o[3] = 8;
+    o[4] = 0;
+    var k = 1;
+    while k < arg_count(args) {
+        if k + 1 >= arg_count(args) {
+            return "each option takes a value";
+        }
+        let name = arg(args, k);
+        let value = arg(args, k + 1);
+        var v = 0;
+        var i = 0;
+        if len(value) == 0 || len(value) > 9 {
+            return "an option's value is a number";
+        }
+        while i < len(value) {
+            let c = int_of(value[i]);
+            if c < '0' || c > '9' {
+                return "an option's value is a number";
+            }
+            v = v * 10 + c - '0';
+            i = i + 1;
+        }
+        if bytes.equal(name, "--modulus") {
+            o[0] = v;
+        } else if bytes.equal(name, "--a") {
+            o[1] = v;
+        } else if bytes.equal(name, "--seed") {
+            o[2] = v;
+        } else if bytes.equal(name, "--runs") {
+            o[3] = v;
+        } else if bytes.equal(name, "--check") {
+            o[4] = v;
+        } else {
+            return "the options are --modulus, --a, --seed, --runs and --check";
+        }
+        k = k + 2;
+    }
+    if o[0] < 15 || o[0] > 4095 {
+        return "--modulus is 15 to 4095 (at most 27 qubits)";
+    }
+    if o[0] % 2 == 0 {
+        return "the modulus is even: 2 divides it, with nothing quantum";
+    }
+    if perfect_power(o[0]) {
+        return "the modulus is a perfect power: Shor's algorithm finds that classically";
+    }
+    if o[1] >= 0 && (o[1] < 2 || o[1] > o[0] - 2) {
+        return "--a is 2 to N - 2";
+    }
+    if o[2] == 0 {
+        return "--seed is not 0 (the generator would stay at 0)";
+    }
+    if o[3] < 1 || o[3] > 64 {
+        return "--runs is 1 to 64";
+    }
+    if o[4] == 1 && o[0] > 255 {
+        return "--check 1 is for a modulus up to 255";
+    }
+    return "";
+}
+
+// Opens the device, compiles the kernels and allocates the state; false (with g[g_failed()]) if one step fails.
+fn setup[&h, &f, &g](heap: &!h Heap, ffi: &f Ffi("libmetalgpu"), g: &!g [int], q: int, check: bool) -> [heap, ffi("libmetalgpu")] bool {
+    if cgpu_open(ffi) < 0 {
+        return false;
+    }
+    let source = kernels(heap);
+    var lib = -1;
+    borrow source as &s in {
+        lib = cgpu_compile(ffi, buffer.bytes(s));
+    }
+    buffer.drop(heap, source);
+    if lib < 0 {
+        return false;
+    }
+    g[8] = cgpu_function(ffi, lib, "kh");
+    g[9] = cgpu_function(ffi, lib, "kx");
+    g[10] = cgpu_function(ffi, lib, "kswap");
+    g[11] = cgpu_function(ffi, lib, "kphase");
+    g[12] = cgpu_function(ffi, lib, "kprob");
+    g[13] = cgpu_function(ffi, lib, "kkeep");
+    g[14] = cgpu_function(ffi, lib, "kdump");
+    var k = 8;
+    while k < 15 {
+        if g[k] < 0 {
+            return false;
+        }
+        k = k + 1;
+    }
+    let size = 1 << q;
+    g[g_size()] = size;
+    g[g_state()] = cgpu_alloc(ffi, 8 * size);
+    g[g_params()] = cgpu_alloc(ffi, param_bytes());
+    var out = size / 16;
+    if check {
+        out = 8 * size;
+    }
+    g[g_out()] = cgpu_alloc(ffi, out);
+    return g[g_state()] >= 0 && g[g_params()] >= 0 && g[g_out()] >= 0;
+}
+
+fn factor[&h, &f, &i, &o, &g, &b, &t, &p, &u, &s, &d](heap: &!h Heap, ffi: &f Ffi("libmetalgpu"), io: &!i Io, o: &o [int], g: &!g [int], pb: &!b [byte], terms: &!t [int], ops: &!p [int], scratch: &!u [int], cpu: &!s [float], got: &!d [byte]) -> [heap, ffi("libmetalgpu"), io_write, err_write] int {
+    let modulus = o[0];
+    let n = width(modulus);
+    let q = 2 * n + 3;
+    var status = 1;
+    if !setup(heap, ffi, g, q, o[4] == 1) {
+        io.error_all(io, "shor-gpu: the device could not be set up\n");
+        return 3;
+    }
+    region r {
+        let rng = alloc_slice[r](1, o[2]);
+        let bits = alloc_slice[r](2 * n, byte_of('0'));
+        let applied = alloc_slice[r](1, 0);
+        let report = alloc_slice[r](1, 0.0);
+        var p = 0;
+        var run = 1;
+        while run <= o[3] && p == 0 && g[g_failed()] == 0 {
+            var a = o[1];
+            if a < 0 {
+                a = 2 + truncate(measure.next(rng) * float_of(modulus - 3));
+            }
+            io.write_all(io, "{\"run\":");
+            io.print_int(io, run);
+            json_int(io, "a", a);
+            let common = gcd(a, modulus);
+            if common > 1 {
+                p = common;
+                json_int(io, "gcd", common);
+            } else {
+                let y = find_phase(ffi, g, pb, terms, ops, scratch, rng, bits, applied, cpu, got, report, a, modulus);
+                io.write_all(io, ",\"bits\":\"");
+                io.write_all(io, bits);
+                io.write_all(io, "\"");
+                json_int(io, "y", y);
+                json_int(io, "t", 2 * n);
+                let period = period_from(y, 2 * n, a, modulus);
+                json_int(io, "period", period);
+                if period == 0 {
+                    io.write_all(io, ",\"why\":\"no period from this y\"");
+                } else if period % 2 == 1 {
+                    io.write_all(io, ",\"why\":\"the period is odd\"");
+                } else {
+                    let half = power(a, period / 2, modulus);
+                    if half == modulus - 1 {
+                        io.write_all(io, ",\"why\":\"a^(r/2) = -1 mod N\"");
+                    } else {
+                        var d = gcd(half + modulus - 1, modulus);
+                        if d == 1 || d == modulus {
+                            d = gcd(half + 1, modulus);
+                        }
+                        if d > 1 && d < modulus {
+                            p = d;
+                            json_int(io, "factor", d);
+                        } else {
+                            io.write_all(io, ",\"why\":\"the gcds are trivial\"");
+                        }
+                    }
+                }
+            }
+            json_int(io, "gates", applied[0]);
+            io.write_all(io, "}");
+            io.newline(io);
+            run = run + 1;
+        }
+        if p > 0 {
+            status = 0;
+            var small = p;
+            var large = modulus / p;
+            if large < small {
+                small = modulus / p;
+                large = p;
+            }
+            io.write_all(io, "{\"modulus\":");
+            io.print_int(io, modulus);
+            io.write_all(io, ",\"factors\":[");
+            io.print_int(io, small);
+            io.write_all(io, ",");
+            io.print_int(io, large);
+            io.write_all(io, "]");
+            json_int(io, "runs", run - 1);
+            json_int(io, "qubits", q);
+            json_int(io, "gates", applied[0]);
+            io.write_all(io, "}");
+            io.newline(io);
+        }
+        if o[4] == 1 {
+            // in units of 10^-9, so that it is a whole number
+            io.write_all(io, "{\"worst_difference_1e9\":");
+            io.print_int(io, truncate(report[0] * 1000000000.0));
+            io.write_all(io, "}");
+            io.newline(io);
+        }
+    }
+    if g[g_failed()] == 1 {
+        io.error_all(io, "shor-gpu: the device failed\n");
+        status = 3;
+    }
+    if g[g_failed()] == 2 {
+        io.error_all(io, "shor-gpu: the GPU and the CPU measured different bits\n");
+        status = 3;
+    }
+    return status;
+}
+
+fn main(world: World) -> [] int {
+    let Split { io, ffi, fs, heap, args, net, clock, signals, exec } = split(world);
+    release(fs);
+    release(net);
+    release(clock);
+    release(signals);
+    release(exec);
+    let metal = narrow(ffi, "libmetalgpu");
+    var status = 2;
+    region r {
+        let o = alloc_slice[r](5, 0);
+        var refusal = "";
+        borrow args as &a in {
+            refusal = read_args(a, o);
+        }
+        borrow mut io as &!i in {
+            if len(refusal) > 0 {
+                io.error_all(i, "shor-gpu: ");
+                io.error_all(i, refusal);
+                io.error_all(i, "\n");
+            } else {
+                let n = width(o[0]);
+                let size = 1 << 2 * n + 3;
+                var cpu_floats = 0;
+                var got_bytes = size / 16;
+                if o[4] == 1 {
+                    cpu_floats = 2 * size;
+                    got_bytes = 8 * size;
+                }
+                borrow mut heap as &!h in {
+                    let opsb = box_slice(h, circ.room(n), 0);
+                    let scb = box_slice(h, circ.room(n), 0);
+                    let pbb = box_slice(h, param_bytes(), byte_of(0));
+                    let cpub = box_slice(h, cpu_floats, 0.0);
+                    let gotb = box_slice(h, got_bytes, byte_of(0));
+                    borrow mut opsb as &!p in {
+                        borrow mut scb as &!s in {
+                            borrow mut pbb as &!b in {
+                                borrow mut cpub as &!c in {
+                                    borrow mut gotb as &!d in {
+                                        region q {
+                                            let g = alloc_slice[q](16, 0);
+                                            let terms = alloc_slice[q](2 * most_terms(), 0);
+                                            borrow metal as &m in {
+                                                status = factor(h, m, i, o, g, contents(b), terms, contents(p), contents(s), contents(c), contents(d));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    unbox_slice(h, opsb);
+                    unbox_slice(h, scb);
+                    unbox_slice(h, pbb);
+                    unbox_slice(h, cpub);
+                    unbox_slice(h, gotb);
+                }
+            }
+        }
+    }
+    release(metal);
+    release(args);
+    release(io);
+    release(heap);
+    return status;
+}
