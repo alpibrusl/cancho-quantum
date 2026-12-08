@@ -1,0 +1,17 @@
+edition 8;
+
+module ttyport;
+
+// The serial port of the tools in this folder: the first argument that begins with /dev/, else /dev/ttyUSB1.
+
+pub fn open[&t, &g](tty: &t Tty("/dev"), args: &g Args) -> [args, tty_open("/dev")] TtyOpened {
+    var i = 1;
+    while i < arg_count(args) {
+        let s = arg(args, i);
+        if len(s) > 5 && int_of(s[0]) == 47 && int_of(s[1]) == 100 && int_of(s[2]) == 101 && int_of(s[3]) == 118 && int_of(s[4]) == 47 {
+            return tty_open(tty, s);
+        }
+        i = i + 1;
+    }
+    return tty_open(tty, "/dev/ttyUSB1");
+}

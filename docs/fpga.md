@@ -12,7 +12,7 @@ that. It is about exact integer counting, and about timing a CPU cannot do.
 ## 1. `tools/fpga/hist.cho`: the board counts qsim's samples
 
 ```sh
-cancho build tools/fpga/labio.cho tools/fpga/hist.cho --std -o fpga-hist
+cancho build tools/fpga/labio.cho tools/fpga/ttyport.cho tools/fpga/hist.cho --std -o fpga-hist
 printf 'n 3\nh 0\ncx 0 1\ncx 1 2\nseed 7\nsample 1000\n' | qsim | grep ^sample | ./fpga-hist
 ```
 
@@ -42,6 +42,17 @@ spacing of the edges with the schedule.
 schedule's (20, 60, 20 and 40 ns x 27). Both the player and the recorder use the same clock, so this shows they agree with each other
 and with the schedule, not that the pins are right against an outside instrument (no scope or logic analyser was used). Limits: qubits 0
 to 5 only; at most 32 gates; digital pins only, no DAC or ADC; the schedule has no measurement or classical control.
+
+## 3. Changes of 2026-12-08, after a second board run (from a Mac)
+
+Both tools now take the serial port as a `/dev/...` argument (default `/dev/ttyUSB1`). Three faults were reproduced on the board and fixed:
+
+- `seq` counted `n 3` and `seed 5` as gates, and silently skipped gates with an angle, a qubit above 5 or past the 32nd; each of those runs
+  reported no errors. It now accepts a named list of lines and refuses the circuit otherwise.
+- `hist` lost the first shot when it repeated the last value of the previous run (5 shots, then 4). It now starts from the register's toggle bit.
+- After a failed write `hist` printed "bins different: 0" without comparing. It now says that nothing was compared.
+
+One histogram run stopped on a failed write after 498 shots; six repeats passed and the cause is not known.
 
 ## Not done
 

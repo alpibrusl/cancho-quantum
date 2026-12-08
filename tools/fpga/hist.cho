@@ -3,6 +3,7 @@ edition 8;
 import std.io;
 import std.buffer;
 import labio;
+import ttyport;
 
 // hist.cho -- qsim's `sample` output counted again by an FPGA, and the two counts compared.
 //
@@ -11,22 +12,23 @@ import labio;
 // qsim prints one line per distinct outcome, `sample <bits> <count>` (src/dump.cho), not the shots in order. This program sends the board
 // <count> shots of each outcome, in the order printed, through the histogram of the lab design (cancho-hdl: rtl/lab.v, lab/lab.chw), then
 // reads every bin back and compares it with qsim's count. What it shows is that the board counts exactly what it is sent; it does not
-// show anything about how qsim draws its samples, which this does not touch. n at most 12 qubits (4096 bins), at most 65535 shots per outcome.
+// show anything about how qsim draws its samples, which this does not touch. n at most 12 qubits (4096 bins), at most 65535 shots per outcome;
+// anything outside that is refused. The serial port is /dev/ttyUSB1, or a /dev/... argument.
 // Authority: standard input and output, the Tty capability under /dev, a poll. No filesystem, no network, no foreign call.
-// Exit: 0 all bins equal, 1 a bin differs, 3 to 7 the port or the board, 2 nothing to count.
+// Exit: 0 all bins equal, 1 a bin differs, 3 to 7 the port or the board, 2 nothing to count or input refused.
 
 fn main(world: World) -> [] int {
     let Split { io, ffi, fs, heap, args, net, clock, signals, exec, tty } = split(world);
-    release(ffi); release(fs); release(args); release(net); release(signals); release(exec); release(clock);
+    release(ffi); release(fs); release(net); release(signals); release(exec); release(clock);
     let device = narrow(tty, "/dev");
     var status_code = 0;
     var failures = 0;
     match poller_new() {
-        Polling::Failed(e) => { release(device); release(io); release(heap); return 1; }
+        Polling::Failed(e) => { release(args); release(device); release(io); release(heap); return 1; }
         Polling::Ok(open) => {
             var p = open;
-            borrow device as &t in {
-                match tty_open(t, "/dev/ttyUSB1") {
+            borrow args as &g in { borrow device as &t in {
+                match ttyport.open(t, g) {
                     TtyOpened::Failed(errno) => { status_code = 3; }
                     TtyOpened::Ok(port) => {
                         borrow mut port as &!q in {
@@ -42,10 +44,14 @@ fn main(world: World) -> [] int {
                                     let line = alloc_slice[r](256, byte_of(0));
                                     var n = 0;
                                     var shots = 0;
-                                    labio.write_reg(q, pw, frame, ans, 0, 4);        // clear the bins
+                                    if labio.write_reg(q, pw, frame, ans, 0, 4) != 0 { status_code = 5; }        // clear the bins
                                     labio.pause(pw, 5);
-                                    labio.write_reg(q, pw, frame, ans, 0, 0);
+                                    if labio.write_reg(q, pw, frame, ans, 0, 0) != 0 { status_code = 5; }
+                                    // The board counts a shot when HIST_IN changes, and the register keeps the last run's value: start
+                                    // from its toggle bit, so the first shot is a change even if it repeats the last outcome.
                                     var tog = 0;
+                                    let last = labio.read_reg(q, pw, cmd, ans, 44);
+                                    if last < 0 { status_code = 6; } else { tog = (last / 4096) % 2; }
                                     var len = 0;
                                     var going = true;
                                     while going && status_code == 0 {
@@ -59,9 +65,11 @@ fn main(world: World) -> [] int {
                                                 var outcome = 0;
                                                 var j = 7;
                                                 while j < len && int_of(line[j]) != 32 {
-                                                    outcome = outcome * 2 + (int_of(line[j]) - 48);
+                                                    let d = int_of(line[j]) - 48;
+                                                    if d < 0 || d > 1 || j - 7 >= 12 { status_code = 2; } else { outcome = outcome * 2 + d; }
                                                     j = j + 1;
                                                 }
+                                                if n != 0 && n != j - 7 { status_code = 2; }
                                                 n = j - 7;
                                                 var count = 0;
                                                 j = j + 1;
@@ -69,10 +77,13 @@ fn main(world: World) -> [] int {
                                                     count = count * 10 + (int_of(line[j]) - 48);
                                                     j = j + 1;
                                                 }
-                                                if n >= 1 && n <= 12 {
+                                                if n < 1 || n > 12 { status_code = 2; }
+                                                // the board's bins are 16 bits wide
+                                                if status_code == 0 && want[outcome] + count > 65535 { status_code = 2; }
+                                                if status_code == 0 {
                                                     want[outcome] = want[outcome] + count;
                                                     var s = 0;
-                                                    while s < count {
+                                                    while s < count && status_code == 0 {
                                                         tog = 1 - tog;
                                                         if labio.write_reg(q, pw, frame, ans, 44, tog * 4096 + outcome) != 0 { status_code = 5; }
                                                         shots = shots + 1;
@@ -85,6 +96,11 @@ fn main(world: World) -> [] int {
                                         }
                                     }
                                     if shots == 0 && status_code == 0 { status_code = 2; }
+                                    if status_code != 0 {
+                                        borrow mut heap as &!h in { borrow mut io as &!i in {
+                                            labio.say(h, i, "stopped: nothing was compared. Shots sent before stopping: ", shots, "");
+                                        } }
+                                    }
                                     var bins = 1;
                                     var z = 0;
                                     while z < n { bins = bins * 2; z = z + 1; }
@@ -112,20 +128,23 @@ fn main(world: World) -> [] int {
                                         }
                                         b = b + 1;
                                     }
-                                    let total = labio.read_reg(q, pw, cmd, ans, 56);
-                                    borrow mut heap as &!h in { borrow mut io as &!i in {
-                                        labio.say(h, i, "shots sent: ", shots, "");
-                                        labio.say(h, i, "total counted by the board: ", total, "");
-                                        labio.say(h, i, "bins different from qsim's counts: ", failures, "");
-                                    } }
-                                    if total != shots { failures = failures + 1; }
+                                    if status_code == 0 {
+                                        let total = labio.read_reg(q, pw, cmd, ans, 56);
+                                        borrow mut heap as &!h in { borrow mut io as &!i in {
+                                            labio.say(h, i, "shots sent: ", shots, "");
+                                            labio.say(h, i, "total counted by the board: ", total, "");
+                                            labio.say(h, i, "bins different from qsim's counts: ", failures, "");
+                                        } }
+                                        if total != shots { failures = failures + 1; }
+                                    }
                                 }
                             }
                         }
                         tty_close(port);
                     }
                 }
-            }
+            } }
+            release(args);
             release(device);
             poller_close(p);
         }
