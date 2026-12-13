@@ -506,42 +506,42 @@ library  81ff953cae0be924...</pre>
 <ul class="gallery">
   <li class="gtile"><h4>No cloning</h4>
       <p>Measuring the same qubit twice. The first <code>measure</code> consumes it.<br><span class="rule">linear-use-after-move</span></p>
-      <pre class="code small err">`q` has already been consumed; a `res` value is used exactly once</pre>
+      <pre class="code small err">A `res` value is used exactly once. Once it has been moved or consumed there is nothing left to use, borrow or read.</pre>
       <p class="glinks"><a href="https://github.com/alpibrusl/cancho-quantum/blob/main/tests/reject/clone_qubit.cho">Fixture</a></p>
 </li>
   <li class="gtile"><h4>No dropping</h4>
       <p>A gate borrows the qubit and hands it back, so the function still owes a consumption.<br><span class="rule">linear-value-unconsumed</span></p>
-      <pre class="code small err">`q` is still live here; a `res` value must be consumed on every path</pre>
+      <pre class="code small err">A `res` value is consumed exactly once on every path: not dropped at the end of a block, not discarded by an assignment or a statement, and not left to differ between branches.</pre>
       <p class="glinks"><a href="https://github.com/alpibrusl/cancho-quantum/blob/main/tests/reject/drop_qubit.cho">Fixture</a></p>
 </li>
   <li class="gtile"><h4>Measurement collapses</h4>
       <p>After <code>measure</code> there is no qubit left to borrow.<br><span class="rule">linear-use-after-move</span></p>
-      <pre class="code small err">`q` has already been consumed; there is nothing left to borrow</pre>
+      <pre class="code small err">A `res` value is used exactly once. Once it has been moved or consumed there is nothing left to use, borrow or read.</pre>
       <p class="glinks"><a href="https://github.com/alpibrusl/cancho-quantum/blob/main/tests/reject/use_after_measure.cho">Fixture</a></p>
 </li>
   <li class="gtile"><h4>No escaping a borrow</h4>
       <p>A reference to a qubit may not outlive the block that borrowed it.<br><span class="rule">reference-escapes-region</span></p>
-      <pre class="code small err">this returns a reference into `r`, which is a `borrow` block in this function; a reference may not outlive its region</pre>
+      <pre class="code small err">A reference may not outlive the region it points into — an arena, a `borrow` block, or a caller&#x27;s region parameter.</pre>
       <p class="glinks"><a href="https://github.com/alpibrusl/cancho-quantum/blob/main/tests/reject/escape_borrow.cho">Fixture</a></p>
 </li>
   <li class="gtile"><h4>One measurement per qubit</h4>
       <p><code>measure</code> inside a loop consumes on the first pass and has nothing on the second.<br><span class="rule">linear-value-unconsumed</span></p>
-      <pre class="code small err">`q` is consumed inside this loop; the next iteration would use it again</pre>
+      <pre class="code small err">A `res` value is consumed exactly once on every path: not dropped at the end of a block, not discarded by an assignment or a statement, and not left to differ between branches.</pre>
       <p class="glinks"><a href="https://github.com/alpibrusl/cancho-quantum/blob/main/tests/reject/measure_in_loop.cho">Fixture</a></p>
 </li>
   <li class="gtile"><h4>One gate at a time</h4>
       <p>No second unique borrow of a qubit while a gate on it is in flight.<br><span class="rule">borrow-conflict</span></p>
-      <pre class="code small err">`q` is already uniquely borrowed; a `&amp;!` reference is the only way to reach a value, so there is at most one</pre>
+      <pre class="code small err">A unique reference `&amp;!` is the only way to reach its referent while it lives, so nothing else may read, write, move or consume that value meanwhile.</pre>
       <p class="glinks"><a href="https://github.com/alpibrusl/cancho-quantum/blob/main/tests/reject/two_mutable_borrows.cho">Fixture</a></p>
 </li>
   <li class="gtile"><h4>No peeking at identity</h4>
       <p>The index of an owned qubit cannot be read out of it.<br><span class="rule">linear-value-taken-apart</span></p>
-      <pre class="code small err">`Qubit` is `res`, so a field cannot be read out of it; take the whole value apart with a destructuring `let` (a non-owning read is a borrow, which is §5)</pre>
+      <pre class="code small err">A `res` value is ended by the function that owns that job — `release`, `unbox`, a destructuring `let` — and never by reading a part out of it, which would leave the rest unaccounted for.</pre>
       <p class="glinks"><a href="https://github.com/alpibrusl/cancho-quantum/blob/main/tests/reject/read_qubit_index.cho">Fixture</a></p>
 </li>
   <li class="gtile"><h4>Control is read, target is written</h4>
       <p>A control borrowed shared cannot stand where the operand to change is expected.<br><span class="rule">type-mismatch</span></p>
-      <pre class="code small err">expected a unique reference `&amp;!`, found a shared one `&amp;`</pre>
+      <pre class="code small err">An expression&#x27;s type does not match what the context requires — a return type, an annotation, a parameter, or the mode of a reference.</pre>
       <p class="glinks"><a href="https://github.com/alpibrusl/cancho-quantum/blob/main/tests/reject/control_written.cho">Fixture</a></p>
 </li>
 </ul>
@@ -693,7 +693,7 @@ python3 scripts/check_types.py</code></pre>
 <script>
 (function () {
   var screen = document.getElementById("screen");
-  var script = [[["d", "$ cancho check src/*.cho tests/reject/clone_qubit.cho --std"], ["b", "error: `q` has already been consumed; a `res` value is used exactly once"], ["d", "  rule: linear-use-after-move"]], [["d", "$ cancho check src/*.cho tests/reject/drop_qubit.cho --std"], ["b", "error: `q` is still live here; a `res` value must be consumed on every path"], ["d", "  rule: linear-value-unconsumed"]], [["d", "$ cancho check src/*.cho tests/reject/use_after_measure.cho --std"], ["b", "error: `q` has already been consumed; there is nothing left to borrow"], ["d", "  rule: linear-use-after-move"]]];
+  var script = [[["d", "$ cancho check src/*.cho tests/reject/clone_qubit.cho --std"], ["b", "error: A `res` value is used exactly once. Once it has been moved or consumed there is nothing left to use, borrow or read."], ["d", "  rule: linear-use-after-move"]], [["d", "$ cancho check src/*.cho tests/reject/drop_qubit.cho --std"], ["b", "error: A `res` value is consumed exactly once on every path: not dropped at the end of a block, not discarded by an assignment or a statement, and not left to differ between branches."], ["d", "  rule: linear-value-unconsumed"]], [["d", "$ cancho check src/*.cho tests/reject/use_after_measure.cho --std"], ["b", "error: A `res` value is used exactly once. Once it has been moved or consumed there is nothing left to use, borrow or read."], ["d", "  rule: linear-use-after-move"]]];
   var timer = null;
   function esc(s) { return s.replace(/&/g, "&amp;").replace(/</g, "&lt;"); }
   function play() {
