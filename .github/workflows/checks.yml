@@ -1,7 +1,7 @@
 name: checks
 # A push to main, and a pull request's head. The compiler is cancho at the commit CANCHO_REF names, built from its
 # seed by itself; the oracles are Qiskit and numpy. The commit is moved on purpose, in a change of its own whose CI is
-# the test of the new compiler (pinned 2026-12-07 to the main that passed with #35). Only the checks that pass on main with that compiler are here
+# the test of the new compiler (pinned 2026-12-13 to release 0.1.2). Only the checks that pass on main with that compiler are here
 # (2026-12-07): check_diff's two qasm trap fixtures still expect what #25 and #27 made legal, and check_qasm asks
 # for a cranelift backend the standalone compiler does not have. Each is to be added when fixed, not loosened.
 # The hardware path runs with no account: a fake IBM device (FakePerth's noise on Aer) stands in for the device.
@@ -13,7 +13,7 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
-  CANCHO_REF: 0d5a7984a3b69b778488f23ff5f28c59e63a9520
+  CANCHO_REF: 431f76288e9bbcfa361f608e1355b55b2de25523
 jobs:
   checks:
     runs-on: ubuntu-24.04
