@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run every circuit in tests/diff/ through qsim and compare with its .ref.
 
-    python3 scripts/check_diff.py [--tol 1e-12] [--backend cranelift|llvm] [name ...]
+    python3 scripts/check_diff.py [--tol 1e-12] [--backend llvm] [name ...]
 
 Builds `qsim` once with the compiler on PATH (or $CANCHO), runs each `.qc`
 on standard input, and compares:
@@ -68,7 +68,7 @@ def build(compiler, backend, exe):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tol", type=float, default=1e-12)
-    ap.add_argument("--backend", default="cranelift")
+    ap.add_argument("--backend", default="llvm")
     ap.add_argument("--compiler", default=os.environ.get("CANCHO", "cancho"))
     ap.add_argument("--exe", default=None, help="use an already-built qsim")
     ap.add_argument("names", nargs="*")
