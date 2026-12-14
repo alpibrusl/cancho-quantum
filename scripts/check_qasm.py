@@ -696,7 +696,7 @@ def main():
     args = ap.parse_args()
     exe = args.exe or os.path.join(tempfile.mkdtemp(prefix="qasm-"), "qsim")
     if not args.exe:
-        build(args.compiler, "cranelift", exe)
+        build(args.compiler, "llvm", exe)
     qdir = os.path.join(ROOT, "tests", "qasm")
     names = sorted(f[:-5] for f in os.listdir(qdir) if f.endswith(".qasm"))
     failed, refused, accepted = [], 0, 0

@@ -1,9 +1,7 @@
 name: checks
 # A push to main, and a pull request's head. The compiler is cancho at the commit CANCHO_REF names, built from its
 # seed by itself; the oracles are Qiskit and numpy. The commit is moved on purpose, in a change of its own whose CI is
-# the test of the new compiler (pinned 2026-12-13 to release 0.1.2). Only the checks that pass on main with that compiler are here
-# (2026-12-07): check_diff's two qasm trap fixtures still expect what #25 and #27 made legal, and check_qasm asks
-# for a cranelift backend the standalone compiler does not have. Each is to be added when fixed, not loosened.
+# the test of the new compiler (pinned 2026-12-13 to release 0.1.2).
 # The hardware path runs with no account: a fake IBM device (FakePerth's noise on Aer) stands in for the device.
 on:
   push:
@@ -19,6 +17,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # check_qasm builds the reader of rev 5070a8e to check the old angle grammar did not move
       - name: tools
         run: |
           sudo apt-get update && sudo apt-get install -y clang lld llvm
@@ -34,6 +34,10 @@ jobs:
         run: /tmp/cancho-out/cancho build src/*.cho --std -o /tmp/qsim
       - name: types (M2), every fixture refused or accepted as it says
         run: /tmp/venv/bin/python scripts/check_types.py --compiler /tmp/cancho-out/cancho --backend llvm
+      - name: M1, every circuit against Qiskit's amplitudes, and the programs in tests/trap/ stop
+        run: /tmp/venv/bin/python scripts/check_diff.py --compiler /tmp/cancho-out/cancho
+      - name: the OpenQASM reader against Qiskit (docs/qasm-gates.md)
+        run: /tmp/venv/bin/python scripts/check_qasm.py --compiler /tmp/cancho-out/cancho
       - name: Shor against Qiskit and numpy (docs/shor.md), with 247
         run: CANCHO=/tmp/cancho-out/cancho /tmp/venv/bin/python scripts/check_shor.py --long
       - name: the landing page is what tools/site makes
