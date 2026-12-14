@@ -23,3 +23,10 @@ The plaintext is `HARVESTNOW` (A = 0). The run took 23 s on 19 qubits. Checked b
 
 It does not show that RSA-2048 falls. The same construction needs 4,099 error-corrected qubits and on the order of
 10^10 gates for that ([`docs/shor.md`](../../docs/shor.md), section 6).
+
+## On a GPU
+
+[`gpu/`](gpu/) runs the same circuit on an Apple GPU, in single precision, for moduli up to 12 bits. With the same
+options it prints the same lines as `shor` (compared up to 10 bits). One run each on an M4 Max:
+899 = 29 x 31 in 16 s (23 qubits), 3599 = 59 x 61 in 739 s (27 qubits). Measurements and limits:
+[`docs/shor-gpu.md`](../../docs/shor-gpu.md).
